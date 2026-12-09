@@ -3934,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-runtime-cef"
-version = "3.0.0-alpha.7+ny.158.1.4"
+version = "3.0.0-alpha.7+ny.158.1.5"
 dependencies = [
  "base64 0.22.1",
  "cef",

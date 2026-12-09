@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "tauri-runtime-cef"
-version = "3.0.0-alpha.7+ny.158.1.4"
+version = "3.0.0-alpha.7+ny.158.1.5"
 authors = ["Tauri Programme within The Commons Conservancy"]
 build = "build.rs"
 links = "tauri_runtime_cef"
