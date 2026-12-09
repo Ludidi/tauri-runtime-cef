@@ -323,9 +323,21 @@ wrap_with_args! {
     fn keyboard_handler(&self) -> Option<KeyboardHandler> {
       Some(TauriCefKeyboardHandler::new(
         self.devtools_enabled,
+        !(cfg!(all(target_os = "macos", feature = "surface-embed")) && self.is_surface_guest),
         self.handlers.shortcut_filter.clone(),
         self.scoped_status(),
       ))
+    }
+
+    #[cfg(all(target_os = "macos", feature = "surface-embed"))]
+    fn input_handler(&self) -> Option<InputHandler> {
+      self.is_surface_guest.then(|| {
+        keyboard::SurfaceInputHandler::new(
+          self.frame_navigation_state.clone(),
+          self.handlers.shortcut_filter.clone(),
+          self.scoped_status(),
+        )
+      })
     }
 
     fn command_handler(&self) -> Option<CommandHandler> {

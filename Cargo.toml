@@ -169,6 +169,7 @@ features = [
     "NSEvent",
     "NSImage",
     "NSImageView",
+    "NSMenu",
     "NSProgressIndicator",
     "NSResponder",
     "NSRunningApplication",

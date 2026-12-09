@@ -8,6 +8,8 @@ mod event_loop;
 mod fullscreen;
 mod monitor;
 mod progress;
+#[cfg(feature = "surface-embed")]
+pub(crate) mod surface_keys;
 mod utils;
 mod wake;
 mod webview;

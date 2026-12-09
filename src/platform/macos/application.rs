@@ -113,6 +113,8 @@ define_class!(
   impl CefWinitApplication {
     #[unsafe(method(sendEvent:))]
     unsafe fn send_event(&self, event: &NSEvent) {
+      #[cfg(feature = "surface-embed")]
+      super::surface_keys::remember(event);
       let was_handling = self.ivars().handling_send_event.get();
       self.ivars().handling_send_event.set(Bool::YES);
       let _: () = unsafe { msg_send![super(self), sendEvent: event] };
