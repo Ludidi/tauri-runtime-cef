@@ -78,7 +78,7 @@ wrap_download_handler! {
       // Call handler with Requested event.
       let should_allow =
         (self.download_handler)(tauri_runtime::webview::DownloadEvent::Requested {
-          url: url.clone(),
+          url,
           destination: &mut destination,
         });
 

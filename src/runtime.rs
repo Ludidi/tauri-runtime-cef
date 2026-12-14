@@ -48,8 +48,7 @@ use crate::{
   cef_impl::{client as browser_client, ipc, request_handler},
   macros::wrap_with_args,
   webview::{
-    self, AppWebview, CefWebviewAttributes, CefWebviewDispatcher, Webview, WebviewMessage,
-    create_webview_detached,
+    self, AppWebview, CefWebviewAttributes, CefWebviewDispatcher, Webview, create_webview_detached,
   },
   window::{
     AppWindow, CefWindowDispatcher, WindowMessage, create_window_detached,
@@ -57,6 +56,10 @@ use crate::{
   },
   window_handle::SendRawDisplayHandle,
 };
+#[cfg(target_os = "macos")]
+use winit::platform::macos::EventLoopBuilderExtMacOS;
+#[cfg(windows)]
+use winit::platform::windows::EventLoopBuilderExtWindows;
 #[cfg(any(
   target_os = "linux",
   target_os = "dragonfly",
@@ -64,11 +67,7 @@ use crate::{
   target_os = "netbsd",
   target_os = "openbsd"
 ))]
-use winit::platform::gtk4::EventLoopBuilderExtGtk4;
-#[cfg(target_os = "macos")]
-use winit::platform::macos::EventLoopBuilderExtMacOS;
-#[cfg(windows)]
-use winit::platform::windows::EventLoopBuilderExtWindows;
+use winit_gtk4::{EventLoop as GtkEventLoop, EventLoopAttributes};
 
 /// Native events for application rendering and input forwarding, on the event-loop thread.
 /// `Destroyed` is delivered before the runtime releases the window, including on exit.
@@ -1396,13 +1395,7 @@ fn dispatches_run_event<T: UserEvent>(message: &Message<T>) -> bool {
 }
 
 fn is_script<T: UserEvent>(message: &Message<T>) -> bool {
-  matches!(
-    message,
-    Message::Webview {
-      message: WebviewMessage::EvaluateScript(_) | WebviewMessage::EvaluateScriptWithCallback(..),
-      ..
-    }
-  )
+  matches!(message, Message::Script(_))
 }
 
 #[allow(clippy::result_large_err)]
@@ -1534,13 +1527,13 @@ impl<T: UserEvent> RuntimeContext<T> {
     std::thread::current().id() == self.main_thread_id
   }
 
-  /// Waits for the result of a `CreateWindow` or `CreateWebview` message just sent.
+  /// Waits for the result of a window or webview creation just sent to the event loop.
   ///
   /// On the main thread outside a winit callback the message is queued, not handled
   /// inline, and blocking on it would deadlock the loop that has to handle it. CEF calls
   /// back from its external message pump that way: a new-window handler building a window
   /// from `on_before_popup` would freeze the app. The creation then completes on the
-  /// loop's next pass and a failure is only logged (see `Message::CreateWindow`).
+  /// loop's next pass and a failure is only logged (see `create_window_detached`).
   pub(crate) fn wait_for_creation(&self, result_rx: Receiver<Result<()>>) -> Result<()> {
     if self.is_main_thread() {
       return match result_rx.try_recv() {
@@ -1572,6 +1565,42 @@ impl<T: UserEvent> RuntimeContext<T> {
     }
   }
 
+  /// Runs `f` on the event loop with access to the application state.
+  ///
+  /// Runs inline when called from the main thread inside a winit callback, like
+  /// [`Self::send_message`].
+  pub(crate) fn run_on_main_thread_with_app<F>(&self, f: F) -> Result<()>
+  where
+    F: FnOnce(&mut WinitCefApp<T>, &dyn ActiveEventLoop) + Send + 'static,
+  {
+    self.send_message(Message::TaskWithApp(Box::new(f)))
+  }
+
+  /// Like [`Self::run_on_main_thread_with_app`], for a task that runs a page script.
+  ///
+  /// Scripts keep the order they were sent in: one sent from the main thread is queued
+  /// behind any script still waiting, where another task would run inline.
+  pub(crate) fn run_script_on_main_thread_with_app<F>(&self, f: F) -> Result<()>
+  where
+    F: FnOnce(&mut WinitCefApp<T>, &dyn ActiveEventLoop) + Send + 'static,
+  {
+    self.send_message(Message::Script(Box::new(f)))
+  }
+
+  /// Like [`Self::run_on_main_thread_with_app`], but waits for `f` and returns its result.
+  pub(crate) fn run_on_main_thread_with_app_blocking<R, F>(&self, f: F) -> Result<R>
+  where
+    R: Send + 'static,
+    F: FnOnce(&mut WinitCefApp<T>, &dyn ActiveEventLoop) -> R + Send + 'static,
+  {
+    let (tx, rx) = mpsc::channel();
+    self.run_on_main_thread_with_app(move |app, event_loop| {
+      let _ = tx.send(f(app, event_loop));
+    })?;
+    // Not a plain `recv`: see `recv_reply` for the main-thread case outside a winit callback.
+    self.recv_reply(rx)
+  }
+
   pub(crate) fn next_window_id(&self) -> WindowId {
     self.next_window_id.fetch_add(1, Ordering::Relaxed).into()
   }
@@ -1583,8 +1612,12 @@ impl<T: UserEvent> RuntimeContext<T> {
 
 pub(crate) type AfterWindowCreationCallback = Box<dyn for<'a> Fn(RawWindow<'a>) + Send>;
 
+pub(crate) type TaskWithApp<T> = Box<dyn FnOnce(&mut WinitCefApp<T>, &dyn ActiveEventLoop) + Send>;
+
 pub(crate) enum Message<T: UserEvent> {
-  EventLoop(EventLoopMessage),
+  TaskWithApp(TaskWithApp<T>),
+  /// A task that runs a page script; see `run_script_on_main_thread_with_app`.
+  Script(TaskWithApp<T>),
   BrowserClosed(WindowId, u32),
   CheckInitialNavigation {
     webview_id: u32,
@@ -1613,19 +1646,6 @@ pub(crate) enum Message<T: UserEvent> {
   AccessibilityChanged {
     enabled: bool,
   },
-  CreateWindow {
-    window_id: WindowId,
-    webview_id: Option<u32>,
-    pending: Box<PendingWindow<T, CefRuntime<T>>>,
-    after_window_creation: Option<AfterWindowCreationCallback>,
-    result_tx: Sender<Result<()>>,
-  },
-  CreateWebview {
-    window_id: WindowId,
-    webview_id: u32,
-    pending: Box<PendingWebview<T, CefRuntime<T>>>,
-    result_tx: Sender<Result<()>>,
-  },
   Window {
     window_id: WindowId,
     message: WindowMessage,
@@ -1641,11 +1661,6 @@ pub(crate) enum Message<T: UserEvent> {
   /// whichever window holds the webview now.
   ToggleFullscreen {
     webview_id: u32,
-  },
-  Webview {
-    window_id: WindowId,
-    webview_id: u32,
-    message: WebviewMessage,
   },
   NavigateFirstWebview {
     window_id: WindowId,
@@ -1669,24 +1684,6 @@ fn device_event_filter_to_winit(filter: DeviceEventFilter) -> winit::event_loop:
     DeviceEventFilter::Unfocused => winit::event_loop::DeviceEvents::WhenFocused,
     DeviceEventFilter::Never => winit::event_loop::DeviceEvents::Always,
   }
-}
-
-pub(crate) enum EventLoopMessage {
-  SetTheme(Option<Theme>),
-  SetDeviceEventFilter(DeviceEventFilter),
-  PrimaryMonitor(Sender<Result<Option<Monitor>>>),
-  MonitorFromPoint(Sender<Result<Option<Monitor>>>, f64, f64),
-  AvailableMonitors(Sender<Result<Vec<Monitor>>>),
-  CursorPosition(Sender<Result<PhysicalPosition<f64>>>),
-  DisplayHandle(Sender<std::result::Result<SendRawDisplayHandle, raw_window_handle::HandleError>>),
-  #[cfg(target_os = "macos")]
-  SetActivationPolicy(tauri_runtime::ActivationPolicy),
-  #[cfg(target_os = "macos")]
-  SetDockVisibility(bool),
-  #[cfg(target_os = "macos")]
-  ShowApplication,
-  #[cfg(target_os = "macos")]
-  HideApplication,
 }
 
 #[derive(Debug)]
@@ -1763,17 +1760,22 @@ fn request_native_drag_paths(
   }
 }
 
-macro_rules! event_loop_getter {
-  ($self:ident, $variant:ident) => {{
-    let (tx, rx) = mpsc::channel();
-    match $self
-      .context
-      .send_message(Message::EventLoop(EventLoopMessage::$variant(tx)))
-    {
-      Ok(()) => $self.context.recv_reply(rx),
-      Err(error) => Err(error),
-    }
-  }};
+fn primary_monitor(event_loop: &dyn ActiveEventLoop) -> Option<Monitor> {
+  event_loop
+    .primary_monitor()
+    .map(|monitor| winit_monitor_to_tauri_monitor(&monitor))
+}
+
+fn monitor_from_point(event_loop: &dyn ActiveEventLoop, x: f64, y: f64) -> Option<Monitor> {
+  find_monitor_from_point(event_loop.available_monitors(), x, y)
+    .map(|monitor| winit_monitor_to_tauri_monitor(&monitor))
+}
+
+fn available_monitors(event_loop: &dyn ActiveEventLoop) -> Vec<Monitor> {
+  event_loop
+    .available_monitors()
+    .map(|monitor| winit_monitor_to_tauri_monitor(&monitor))
+    .collect()
 }
 
 fn find_monitor_from_point(
@@ -1921,7 +1923,7 @@ impl<T: UserEvent> WinitCefApp<T> {
             });
         let _ = reply.send(retry);
       }
-      Message::EventLoop(message) => self.handle_event_loop_message(event_loop, message),
+      Message::TaskWithApp(task) | Message::Script(task) => task(self, event_loop),
       Message::PopupPending(request, family) => {
         self.state.pending_popups.push((request, family));
       }
@@ -2025,36 +2027,6 @@ impl<T: UserEvent> WinitCefApp<T> {
           child.destroy_host_window();
         }
       }
-      Message::CreateWindow {
-        window_id,
-        webview_id,
-        pending,
-        after_window_creation,
-        result_tx,
-      } => {
-        let result = self.create_window(
-          event_loop,
-          window_id,
-          webview_id,
-          pending,
-          after_window_creation,
-        );
-        // The caller stopped waiting: see `RuntimeContext::wait_for_creation`.
-        if let Err(mpsc::SendError(Err(error))) = result_tx.send(result) {
-          log::error!("failed to create window: {error}");
-        }
-      }
-      Message::CreateWebview {
-        window_id,
-        webview_id,
-        pending,
-        result_tx,
-      } => {
-        let result = self.create_webview(window_id, webview_id, *pending);
-        if let Err(mpsc::SendError(Err(error))) = result_tx.send(result) {
-          log::error!("failed to create webview: {error}");
-        }
-      }
       Message::Window { window_id, message } => {
         self.handle_window_message(event_loop, window_id, message)
       }
@@ -2083,11 +2055,6 @@ impl<T: UserEvent> WinitCefApp<T> {
           self.handle_window_message(event_loop, window_id, WindowMessage::ToggleFullscreen);
         }
       }
-      Message::Webview {
-        window_id,
-        webview_id,
-        message,
-      } => self.handle_webview_message(window_id, webview_id, message),
       Message::NavigateFirstWebview { window_id, url } => {
         self.navigate_first_webview(window_id, &url)
       }
@@ -2122,63 +2089,15 @@ impl<T: UserEvent> WinitCefApp<T> {
     }
   }
 
-  fn handle_event_loop_message(
-    &mut self,
-    event_loop: &dyn ActiveEventLoop,
-    message: EventLoopMessage,
-  ) {
-    match message {
-      EventLoopMessage::SetTheme(theme) => {
-        *self.context.app_wide_theme.lock().unwrap() = theme;
-        // Windows that chose their own theme keep it; their pages still follow the application.
-        for appwindow in self.state.windows.values_mut() {
-          if appwindow.own_theme.is_none() {
-            appwindow.set_theme(theme);
-          } else {
-            appwindow.apply_cef_theme(theme);
-          }
-        }
+  fn set_app_wide_theme(&mut self, theme: Option<Theme>) {
+    *self.context.app_wide_theme.lock().unwrap() = theme;
+    // Windows that chose their own theme keep it; their pages still follow the application.
+    for appwindow in self.state.windows.values_mut() {
+      if appwindow.own_theme.is_none() {
+        appwindow.set_theme(theme);
+      } else {
+        appwindow.apply_cef_theme(theme);
       }
-      EventLoopMessage::PrimaryMonitor(tx) => {
-        let monitor = event_loop
-          .primary_monitor()
-          .map(|monitor| winit_monitor_to_tauri_monitor(&monitor));
-        let _ = tx.send(Ok(monitor));
-      }
-      EventLoopMessage::MonitorFromPoint(tx, x, y) => {
-        let monitor = find_monitor_from_point(event_loop.available_monitors(), x, y)
-          .map(|monitor| winit_monitor_to_tauri_monitor(&monitor));
-        let _ = tx.send(Ok(monitor));
-      }
-      EventLoopMessage::AvailableMonitors(tx) => {
-        let monitors = event_loop
-          .available_monitors()
-          .map(|monitor| winit_monitor_to_tauri_monitor(&monitor))
-          .collect();
-        let _ = tx.send(Ok(monitors));
-      }
-      EventLoopMessage::SetDeviceEventFilter(filter) => {
-        event_loop.listen_device_events(device_event_filter_to_winit(filter));
-      }
-      EventLoopMessage::CursorPosition(tx) => {
-        let _ = tx.send(event_loop.cursor_position());
-      }
-      EventLoopMessage::DisplayHandle(tx) => {
-        let handle = event_loop
-          .display_handle()
-          .map(|handle| SendRawDisplayHandle(handle.as_raw()));
-        let _ = tx.send(handle);
-      }
-      #[cfg(target_os = "macos")]
-      EventLoopMessage::SetActivationPolicy(activation_policy) => {
-        event_loop.set_activation_policy(activation_policy)
-      }
-      #[cfg(target_os = "macos")]
-      EventLoopMessage::SetDockVisibility(visible) => event_loop.set_dock_visibility(visible),
-      #[cfg(target_os = "macos")]
-      EventLoopMessage::ShowApplication => event_loop.show_application(),
-      #[cfg(target_os = "macos")]
-      EventLoopMessage::HideApplication => event_loop.hide_application(),
     }
   }
 
@@ -2648,7 +2567,23 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
           .as_mut()
           .filter(|state| state.id == id)
         {
-          match value.try_as_file_paths() {
+          let paths = value.try_as_uris().and_then(|uris| {
+            uris
+              .into_iter()
+              .map(|uri| {
+                url::Url::parse(&uri)
+                  .ok()
+                  .and_then(|url| url.to_file_path().ok())
+                  .ok_or_else(|| {
+                    std::io::Error::new(
+                      std::io::ErrorKind::InvalidData,
+                      "invalid file URI in drag transfer",
+                    )
+                  })
+              })
+              .collect::<std::io::Result<Vec<_>>>()
+          });
+          match paths {
             Ok(paths) if !paths.is_empty() => state.paths = Some(paths),
             Ok(_) => reject_drag = state.drop_pending,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -2935,14 +2870,18 @@ impl<T: UserEvent> RuntimeHandle<T> for CefRuntimeHandle<T> {
     &self,
     activation_policy: tauri_runtime::ActivationPolicy,
   ) -> Result<()> {
-    let message = Message::EventLoop(EventLoopMessage::SetActivationPolicy(activation_policy));
-    self.context.send_message(message)
+    self
+      .context
+      .run_on_main_thread_with_app(move |_, event_loop| {
+        event_loop.set_activation_policy(activation_policy)
+      })
   }
 
   #[cfg(target_os = "macos")]
   fn set_dock_visibility(&self, visible: bool) -> Result<()> {
-    let message = Message::EventLoop(EventLoopMessage::SetDockVisibility(visible));
-    self.context.send_message(message)
+    self
+      .context
+      .run_on_main_thread_with_app(move |_, event_loop| event_loop.set_dock_visibility(visible))
   }
 
   fn request_exit(&self, code: i32) -> Result<()> {
@@ -2986,7 +2925,13 @@ impl<T: UserEvent> RuntimeHandle<T> for CefRuntimeHandle<T> {
   fn display_handle(
     &self,
   ) -> std::result::Result<DisplayHandle<'_>, raw_window_handle::HandleError> {
-    let raw = event_loop_getter!(self, DisplayHandle)
+    let raw = self
+      .context
+      .run_on_main_thread_with_app_blocking(|_, event_loop| {
+        event_loop
+          .display_handle()
+          .map(|handle| SendRawDisplayHandle(handle.as_raw()))
+      })
       .map_err(|_| raw_window_handle::HandleError::Unavailable)??;
     // SAFETY: the descriptor was produced by the live event loop on its own
     // thread; the borrowed handle is valid for as long as the runtime is.
@@ -2994,47 +2939,57 @@ impl<T: UserEvent> RuntimeHandle<T> for CefRuntimeHandle<T> {
   }
 
   fn primary_monitor(&self) -> Result<Option<Monitor>> {
-    event_loop_getter!(self, PrimaryMonitor)?
+    self
+      .context
+      .run_on_main_thread_with_app_blocking(|_, event_loop| primary_monitor(event_loop))
   }
 
   fn monitor_from_point(&self, x: f64, y: f64) -> Result<Option<Monitor>> {
-    let (tx, rx) = mpsc::channel();
     self
       .context
-      .send_message(Message::EventLoop(EventLoopMessage::MonitorFromPoint(
-        tx, x, y,
-      )))?;
-    self.context.recv_reply(rx)?
+      .run_on_main_thread_with_app_blocking(move |_, event_loop| {
+        monitor_from_point(event_loop, x, y)
+      })
   }
 
   fn available_monitors(&self) -> Result<Vec<Monitor>> {
-    event_loop_getter!(self, AvailableMonitors)?
+    self
+      .context
+      .run_on_main_thread_with_app_blocking(|_, event_loop| available_monitors(event_loop))
   }
 
   fn cursor_position(&self) -> Result<PhysicalPosition<f64>> {
-    event_loop_getter!(self, CursorPosition)?
+    self
+      .context
+      .run_on_main_thread_with_app_blocking(|_, event_loop| event_loop.cursor_position())?
   }
 
   fn set_theme(&self, theme: Option<Theme>) {
-    let message = Message::EventLoop(EventLoopMessage::SetTheme(theme));
-    let _ = self.context.send_message(message);
+    let _ = self
+      .context
+      .run_on_main_thread_with_app(move |app, _| app.set_app_wide_theme(theme));
   }
 
   #[cfg(target_os = "macos")]
   fn show(&self) -> Result<()> {
-    let message = Message::EventLoop(EventLoopMessage::ShowApplication);
-    self.context.send_message(message)
+    self
+      .context
+      .run_on_main_thread_with_app(|_, event_loop| event_loop.show_application())
   }
 
   #[cfg(target_os = "macos")]
   fn hide(&self) -> Result<()> {
-    let message = Message::EventLoop(EventLoopMessage::HideApplication);
-    self.context.send_message(message)
+    self
+      .context
+      .run_on_main_thread_with_app(|_, event_loop| event_loop.hide_application())
   }
 
   fn set_device_event_filter(&self, filter: DeviceEventFilter) {
-    let message = Message::EventLoop(EventLoopMessage::SetDeviceEventFilter(filter));
-    let _ = self.context.send_message(message);
+    let _ = self
+      .context
+      .run_on_main_thread_with_app(move |_, event_loop| {
+        event_loop.listen_device_events(device_event_filter_to_winit(filter))
+      });
   }
 
   #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -3050,6 +3005,27 @@ impl<T: UserEvent> RuntimeHandle<T> for CefRuntimeHandle<T> {
   fn remove_data_store<F: FnOnce(Result<()>) + Send + 'static>(
     &self,
     _uuid: [u8; 16],
+    cb: F,
+  ) -> Result<()> {
+    cb(Ok(()));
+    Ok(())
+  }
+
+  #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+  fn fetch_profile_identifiers<F: FnOnce(Vec<[u8; 16]>) + Send + 'static>(
+    &self,
+    _data_directories: Vec<std::path::PathBuf>,
+    cb: F,
+  ) -> Result<()> {
+    cb(Vec::new());
+    Ok(())
+  }
+
+  #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+  fn remove_profile<F: FnOnce(Result<()>) + Send + 'static>(
+    &self,
+    _data_directories: Vec<std::path::PathBuf>,
+    _profile_identifier: [u8; 16],
     cb: F,
   ) -> Result<()> {
     cb(Ok(()));
@@ -3138,7 +3114,7 @@ impl TerminationSignals {
 
 impl<T: UserEvent> CefRuntime<T> {
   fn init(
-    mut event_loop_builder: EventLoopBuilder,
+    #[allow(unused)] mut event_loop_builder: EventLoopBuilder,
     runtime_args: RuntimeInitArgs<Cef>,
   ) -> Result<Self> {
     // Snapshot before CEF can touch anything, so we can tell an embedder's own
@@ -3469,7 +3445,6 @@ impl<T: UserEvent> CefRuntime<T> {
       // processes the app spawns later, which is intended for CEF's own subprocesses.
       unsafe { std::env::set_var("GDK_BACKEND", "x11") };
       gtk::gdk::set_allowed_backends("x11");
-      event_loop_builder.with_gtk4();
 
       // the GTK pointers this runtime hands out are GTK 4 objects, whichever bindings the `tauri`
       // crate was compiled against.
@@ -3485,6 +3460,25 @@ impl<T: UserEvent> CefRuntime<T> {
     #[cfg(target_os = "macos")]
     event_loop_builder.with_default_menu(false);
 
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let event_loop = {
+      let backend = GtkEventLoop::new(&EventLoopAttributes::default())
+        .map_err(|e| Error::CreateWindow(Box::new(e)))?;
+      EventLoop::from_backend(Box::new(backend))
+    };
+    #[cfg(not(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    )))]
     let event_loop = event_loop_builder
       .build()
       .map_err(|e| Error::CreateWindow(Box::new(e)))?;
@@ -3500,7 +3494,7 @@ impl<T: UserEvent> CefRuntime<T> {
     };
     let context = RuntimeContext {
       window_event_handler,
-      sender: sender.clone(),
+      sender,
       #[cfg(not(target_os = "macos"))]
       proxy,
       #[cfg(target_os = "macos")]
@@ -3726,7 +3720,9 @@ impl<T: UserEvent> Runtime<T> for CefRuntime<T> {
     target_os = "openbsd"
   ))]
   fn new_any_thread(args: RuntimeInitArgs<Self::RuntimeInitAttrs>) -> Result<Self> {
+    #[allow(unused_mut)]
     let mut event_loop_builder = EventLoopBuilder::default();
+    #[cfg(windows)]
     event_loop_builder.with_any_thread(true);
     Self::init(event_loop_builder, args)
   }
@@ -3760,45 +3756,49 @@ impl<T: UserEvent> Runtime<T> for CefRuntime<T> {
   }
 
   fn primary_monitor(&self) -> Option<Monitor> {
-    event_loop_getter!(self, PrimaryMonitor)
-      .flatten()
+    self
+      .context
+      .run_on_main_thread_with_app_blocking(|_, event_loop| primary_monitor(event_loop))
       .ok()
-      .unwrap_or_default()
+      .flatten()
   }
 
   fn monitor_from_point(&self, x: f64, y: f64) -> Option<Monitor> {
-    let (tx, rx) = mpsc::channel();
     self
       .context
-      .send_message(Message::EventLoop(EventLoopMessage::MonitorFromPoint(
-        tx, x, y,
-      )))
-      .and_then(|_| self.context.recv_reply(rx))
-      .ok()?
+      .run_on_main_thread_with_app_blocking(move |_, event_loop| {
+        monitor_from_point(event_loop, x, y)
+      })
       .ok()
-      .unwrap_or_default()
+      .flatten()
   }
 
   fn available_monitors(&self) -> Vec<Monitor> {
-    event_loop_getter!(self, AvailableMonitors)
-      .flatten()
-      .ok()
+    self
+      .context
+      .run_on_main_thread_with_app_blocking(|_, event_loop| available_monitors(event_loop))
       .unwrap_or_default()
   }
 
   fn cursor_position(&self) -> Result<PhysicalPosition<f64>> {
-    event_loop_getter!(self, CursorPosition)?
+    self
+      .context
+      .run_on_main_thread_with_app_blocking(|_, event_loop| event_loop.cursor_position())?
   }
 
   fn set_theme(&self, theme: Option<Theme>) {
-    let message = Message::EventLoop(EventLoopMessage::SetTheme(theme));
-    let _ = self.context.send_message(message);
+    let _ = self
+      .context
+      .run_on_main_thread_with_app(move |app, _| app.set_app_wide_theme(theme));
   }
 
   #[cfg(target_os = "macos")]
   fn set_activation_policy(&mut self, activation_policy: tauri_runtime::ActivationPolicy) {
-    let message = Message::EventLoop(EventLoopMessage::SetActivationPolicy(activation_policy));
-    let _ = self.context.send_message(message);
+    let _ = self
+      .context
+      .run_on_main_thread_with_app(move |_, event_loop| {
+        event_loop.set_activation_policy(activation_policy)
+      });
   }
 
   #[cfg(target_os = "macos")]
@@ -3815,20 +3815,23 @@ impl<T: UserEvent> Runtime<T> for CefRuntime<T> {
 
   #[cfg(target_os = "macos")]
   fn set_dock_visibility(&mut self, visible: bool) {
-    let message = Message::EventLoop(EventLoopMessage::SetDockVisibility(visible));
-    let _ = self.context.send_message(message);
+    let _ = self
+      .context
+      .run_on_main_thread_with_app(move |_, event_loop| event_loop.set_dock_visibility(visible));
   }
 
   #[cfg(target_os = "macos")]
   fn show(&self) {
-    let message = Message::EventLoop(EventLoopMessage::ShowApplication);
-    let _ = self.context.send_message(message);
+    let _ = self
+      .context
+      .run_on_main_thread_with_app(|_, event_loop| event_loop.show_application());
   }
 
   #[cfg(target_os = "macos")]
   fn hide(&self) {
-    let message = Message::EventLoop(EventLoopMessage::HideApplication);
-    let _ = self.context.send_message(message);
+    let _ = self
+      .context
+      .run_on_main_thread_with_app(|_, event_loop| event_loop.hide_application());
   }
 
   fn set_device_event_filter(&mut self, filter: DeviceEventFilter) {
@@ -3861,7 +3864,7 @@ impl<T: UserEvent> Runtime<T> for CefRuntime<T> {
       Box::new(callback),
       self.scheme_registry,
     );
-    let _ = self.event_loop.run_app(app);
+    let _ = self.event_loop.run_app(Box::new(app));
     cef::shutdown();
   }
 }
