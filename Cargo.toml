@@ -244,3 +244,9 @@ assigning_clones = "warn"
 collapsible_if = "allow"
 or_fun_call = "warn"
 redundant_clone = "warn"
+
+# CEF 158 bindings are built from nyssance/cef-rs and are not on crates.io. This lets the crate
+# resolve on its own; an application that depends on it applies its own patch and ignores this one.
+[patch.crates-io]
+cef = { git = "https://github.com/nyssance/cef-rs", tag = "v158.0.28" }
+cef-dll-sys = { git = "https://github.com/nyssance/cef-rs", tag = "v158.0.28" }
