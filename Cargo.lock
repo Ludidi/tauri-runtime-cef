@@ -328,8 +328,8 @@ dependencies = [
 
 [[package]]
 name = "cef"
-version = "158.0.25+158.0.25"
-source = "git+https://github.com/nyssance/cef-rs?tag=v158.0.28#ac926dacc7e1ed7000b5dc868633a0ab115bf60a"
+version = "160.0.1+160.0.1"
+source = "git+https://github.com/nyssance/cef-rs?tag=v160.0.1#e8e44d501803a6cf6109f0da97d6087df6357042"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -347,8 +347,8 @@ dependencies = [
 
 [[package]]
 name = "cef-dll-sys"
-version = "158.0.25+158.0.25"
-source = "git+https://github.com/nyssance/cef-rs?tag=v158.0.28#ac926dacc7e1ed7000b5dc868633a0ab115bf60a"
+version = "160.0.1+160.0.1"
+source = "git+https://github.com/nyssance/cef-rs?tag=v160.0.1#e8e44d501803a6cf6109f0da97d6087df6357042"
 dependencies = [
  "anyhow",
  "cc",
@@ -811,7 +811,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "download-cef"
 version = "3.0.0"
-source = "git+https://github.com/nyssance/cef-rs?tag=v158.0.28#ac926dacc7e1ed7000b5dc868633a0ab115bf60a"
+source = "git+https://github.com/nyssance/cef-rs?tag=v160.0.1#e8e44d501803a6cf6109f0da97d6087df6357042"
 dependencies = [
  "bzip2",
  "clap",
@@ -3274,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-runtime-cef"
-version = "3.0.0-alpha.8+ny.158.1.6"
+version = "3.0.0-alpha.8+ny.160.0.1"
 dependencies = [
  "base64 0.22.1",
  "cef",
