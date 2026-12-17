@@ -1388,6 +1388,8 @@ impl<T: UserEvent> Drop for MainThreadDispatchGuard<T> {
 fn dispatches_run_event<T: UserEvent>(message: &Message<T>) -> bool {
   match message {
     Message::UserEvent(_) | Message::Opened(_) => true,
+    #[cfg(windows)]
+    Message::RefreshHostFocus(_) => true,
     #[cfg(target_os = "macos")]
     Message::Reopen { .. } => true,
     _ => false,
@@ -1619,6 +1621,8 @@ pub(crate) enum Message<T: UserEvent> {
   /// A task that runs a page script; see `run_script_on_main_thread_with_app`.
   Script(TaskWithApp<T>),
   BrowserClosed(WindowId, u32),
+  #[cfg(windows)]
+  RefreshHostFocus(WindowId),
   CheckInitialNavigation {
     webview_id: u32,
     initial_url: String,
@@ -2076,6 +2080,18 @@ impl<T: UserEvent> WinitCefApp<T> {
           self.exit_if_done(event_loop);
         }
       }
+      #[cfg(windows)]
+      Message::RefreshHostFocus(id) => {
+        // Windows can notify activation more than once during restore. Read
+        // the settled state on the UI thread, just like Window::is_focused.
+        if let Some(host) = self.state.windows.get_mut(&id) {
+          let focused = host.host_focused();
+          if host.reported_focus != focused {
+            host.reported_focus = focused;
+            self.emit_window_event(id, WindowEvent::Focused(focused));
+          }
+        }
+      }
       Message::Opened(urls) => self.run_callback(RunEvent::Opened { urls }),
       #[cfg(target_os = "macos")]
       Message::Reopen {
@@ -2453,6 +2469,8 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
           WindowEvent::Moved(PhysicalPosition::new(pos.x, pos.y)),
         );
       }
+      // On Windows the host reports activation even when CEF holds keyboard focus.
+      #[cfg(not(windows))]
       WinitWindowEvent::Focused(focused) => {
         self.emit_window_event(window_id, WindowEvent::Focused(focused));
       }

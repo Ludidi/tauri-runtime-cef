@@ -472,6 +472,8 @@ pub(crate) struct AppWindow {
   pub(crate) label: String,
   #[cfg(windows)]
   pub(crate) background_surface: Option<SoftbufferSurface>,
+  #[cfg(windows)]
+  pub(crate) reported_focus: bool,
   pub(crate) window: Arc<dyn WinitWindow>,
   pub(crate) attrs: AppWindowAttrs,
   pub(crate) children: Vec<AppWebview>,
@@ -821,6 +823,8 @@ impl<T: UserEvent> WinitCefApp<T> {
       label: pending.label.clone(),
       #[cfg(windows)]
       background_surface: None,
+      #[cfg(windows)]
+      reported_focus: false,
       window: Arc::from(window),
       attrs,
       children: Vec::new(),
@@ -859,6 +863,20 @@ impl<T: UserEvent> WinitCefApp<T> {
       appwindow.set_visible_on_all_workspaces(appwindow.attrs.visible_on_all_workspaces);
       appwindow.set_skip_taskbar(appwindow.attrs.skip_taskbar);
       appwindow.apply_transient_for();
+    }
+
+    #[cfg(windows)]
+    {
+      let context = self.context.clone();
+      appwindow.observe_activation(move || {
+        if let Err(error) = context.send_message(Message::RefreshHostFocus(window_id)) {
+          log::debug!("cannot queue host activation during shutdown: {error}");
+        }
+      })?;
+      // Creation may have activated the host before its observer was installed.
+      self
+        .context
+        .send_message(Message::RefreshHostFocus(window_id))?;
     }
 
     #[cfg(windows)]
@@ -1019,6 +1037,9 @@ impl<T: UserEvent> WinitCefApp<T> {
       WindowMessage::IsFullscreen(tx) => _ = tx.send(Ok(window.fullscreen().is_some())),
       WindowMessage::IsMinimized(tx) => _ = tx.send(Ok(window.is_minimized().unwrap_or(false))),
       WindowMessage::IsMaximized(tx) => _ = tx.send(Ok(window.is_maximized())),
+      #[cfg(windows)]
+      WindowMessage::IsFocused(tx) => _ = tx.send(Ok(appwindow.host_focused())),
+      #[cfg(not(windows))]
       WindowMessage::IsFocused(tx) => _ = tx.send(Ok(window.has_focus())),
       WindowMessage::IsDecorated(tx) => _ = tx.send(Ok(window.is_decorated())),
       WindowMessage::IsResizable(tx) => _ = tx.send(Ok(window.is_resizable())),

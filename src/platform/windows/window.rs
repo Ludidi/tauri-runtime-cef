@@ -8,16 +8,19 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tauri_runtime::{Icon, ProgressBarState, ProgressBarStatus};
 use tauri_utils::config::Color;
 use windows::Win32::{
-  Foundation::{HWND, RECT},
+  Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
   Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
   System::Com::{CLSCTX_SERVER, CoCreateInstance},
   UI::{
-    Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
+    Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, IsWindowEnabled},
     Shell::{
-      ITaskbarList3, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
-      TaskbarList,
+      DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass, TBPF_ERROR,
+      TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
     },
-    WindowsAndMessaging::DestroyIcon,
+    WindowsAndMessaging::{
+      DestroyIcon, IsIconic, IsWindowVisible, SIZE_MINIMIZED, WM_ACTIVATE, WM_NCDESTROY,
+      WM_SHOWWINDOW, WM_SIZE,
+    },
   },
 };
 
@@ -25,7 +28,60 @@ use crate::{window::AppWindow, window_handle::SoftbufferWindowHandle};
 
 use super::icon::icon_to_hicon;
 
+// A windowed CEF browser owns a child HWND. Its keyboard focus changes
+// independently of activation of the top-level window on this UI thread.
+fn is_active_host(hwnd: HWND) -> bool {
+  unsafe {
+    GetActiveWindow() == hwnd && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+  }
+}
+
 impl AppWindow {
+  pub(crate) fn host_focused(&self) -> bool {
+    is_active_host(self.hwnd())
+  }
+
+  pub(crate) fn observe_activation<F: Fn() + 'static>(
+    &self,
+    notify: F,
+  ) -> tauri_runtime::Result<()> {
+    unsafe extern "system" fn observe<F: Fn()>(
+      hwnd: HWND,
+      msg: u32,
+      wparam: WPARAM,
+      lparam: LPARAM,
+      id: usize,
+      data: usize,
+    ) -> LRESULT {
+      // The subclass owns the callback until the HWND is destroyed. Only
+      // enqueue events here: application code must not re-enter the window proc.
+      unsafe {
+        match msg {
+          WM_ACTIVATE | WM_SHOWWINDOW => (&*(data as *const F))(),
+          WM_SIZE if wparam.0 == SIZE_MINIMIZED as usize => (&*(data as *const F))(),
+          WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(observe::<F>), id);
+            drop(Box::from_raw(data as *mut F));
+          }
+          _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+      }
+    }
+
+    let callback = Box::into_raw(Box::new(notify));
+    // SAFETY: This runs once on the HWND's owning thread before attaching CEF.
+    if !unsafe { SetWindowSubclass(self.hwnd(), Some(observe::<F>), 1, callback as usize) }
+      .as_bool()
+    {
+      unsafe { drop(Box::from_raw(callback)) };
+      return Err(tauri_runtime::Error::CreateWindow(
+        "failed to observe Win32 host activation".into(),
+      ));
+    }
+    Ok(())
+  }
+
   pub(crate) fn cef_host_handle(&self) -> cef::sys::cef_window_handle_t {
     cef::sys::HWND(self.hwnd().0 as *mut _)
   }
@@ -170,5 +226,58 @@ impl AppWindow {
     };
     result.ok()?;
     Some((rect.bottom - rect.top) as u32)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use windows::{
+    Win32::UI::{
+      Input::KeyboardAndMouse::{GetFocus, SetFocus},
+      WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, WS_CHILD, WS_POPUP,
+        WS_VISIBLE,
+      },
+    },
+    core::w,
+  };
+
+  #[test]
+  fn child_keyboard_focus_preserves_host_focus_until_hidden() {
+    // Use the system STATIC class so this exercises actual HWND focus without starting CEF.
+    let create = |style, parent| unsafe {
+      CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        w!(""),
+        style,
+        -100,
+        -100,
+        1,
+        1,
+        parent,
+        None,
+        None,
+        None,
+      )
+      .expect("create test HWND")
+    };
+    let host = create(WS_POPUP, None);
+    let child = create(WS_CHILD | WS_VISIBLE, Some(host));
+    // SAFETY: Both HWNDs live on this test thread. Destroying the parent destroys the child.
+    unsafe {
+      let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
+      // SetFocus returns the previous focus, which may be null on a fresh thread.
+      let _ = SetFocus(Some(host));
+      assert_eq!(GetFocus(), host);
+      assert!(is_active_host(host));
+      SetFocus(Some(child)).expect("transfer focus to the child");
+      assert_eq!(GetFocus(), child);
+      assert!(is_active_host(host));
+      let _ = ShowWindow(host, SW_HIDE);
+      assert!(!is_active_host(host));
+      DestroyWindow(host).expect("destroy test HWNDs");
+    }
   }
 }
