@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "tauri-runtime-cef"
-version = "3.0.0-alpha.8+ny.160.0.1"
+version = "3.0.0-alpha.8+ny.160.0.2"
 authors = ["Tauri Programme within The Commons Conservancy"]
 build = "build.rs"
 links = "tauri_runtime_cef"
@@ -72,14 +72,14 @@ harness = false
 version = "0.22"
 
 [dependencies.cef]
-version = "=160.0.1"
+version = "=160.0.2"
 features = [
     "build-util",
     "linux-x11",
 ]
 
 [dependencies.cef-dll-sys]
-version = "=160.0.1"
+version = "=160.0.2"
 default-features = false
 
 [dependencies.dioxus-debug-cell]
@@ -248,5 +248,5 @@ redundant_clone = "warn"
 # CEF 160 bindings are built from nyssance/cef-rs and are not on crates.io. This lets the crate
 # resolve on its own; an application that depends on it applies its own patch and ignores this one.
 [patch.crates-io]
-cef = { git = "https://github.com/nyssance/cef-rs", tag = "v160.0.1" }
-cef-dll-sys = { git = "https://github.com/nyssance/cef-rs", tag = "v160.0.1" }
+cef = { git = "https://github.com/nyssance/cef-rs", tag = "v160.0.2" }
+cef-dll-sys = { git = "https://github.com/nyssance/cef-rs", tag = "v160.0.2" }
