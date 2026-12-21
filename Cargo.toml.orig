@@ -1,6 +1,6 @@
 [package]
 name = "tauri-runtime-cef"
-version = "3.0.0-alpha.8+ny.160.0.3"
+version = "3.0.0-alpha.8+ny.160.0.4"
 description = "Tauri runtime interface for Chromium Embedded Framework"
 # lets `tauri-build` detect the CEF runtime through the `DEP_TAURI_RUNTIME_CEF_RUNTIME` env var
 links = "tauri_runtime_cef"
@@ -48,11 +48,15 @@ winit = { version = "=0.31.0-beta.5", default-features = false }
 
 [target."cfg(windows)".dependencies]
 softbuffer = { version = "0.4", default-features = false }
+windows-core = "0.62"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
   "Win32_Globalization",
   "Win32_System_LibraryLoader",
   "Win32_UI_Input_KeyboardAndMouse",

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "tauri-runtime-cef"
-version = "3.0.0-alpha.8+ny.160.0.3"
+version = "3.0.0-alpha.8+ny.160.0.4"
 authors = ["Tauri Programme within The Commons Conservancy"]
 build = "build.rs"
 links = "tauri_runtime_cef"
@@ -222,6 +222,9 @@ default-features = false
 version = "0.4"
 default-features = false
 
+[target."cfg(windows)".dependencies.windows-core]
+version = "0.62"
+
 [target."cfg(windows)".dependencies.windows]
 version = "0.62"
 features = [
@@ -229,6 +232,9 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_Globalization",
     "Win32_System_LibraryLoader",
     "Win32_UI_Input_KeyboardAndMouse",

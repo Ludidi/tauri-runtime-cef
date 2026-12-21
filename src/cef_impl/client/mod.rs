@@ -19,6 +19,10 @@ mod context_menu;
 mod display;
 mod download;
 mod drag;
+#[cfg(windows)]
+mod windows_drag;
+#[cfg(windows)]
+pub(crate) use windows_drag::install_chrome_drop_target;
 mod find;
 mod frame;
 mod jsdialog;

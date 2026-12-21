@@ -764,6 +764,10 @@ impl<T: UserEvent> WinitCefApp<T> {
       .clone();
     let drag_drop_handler_enabled = pending.webview_attributes.drag_drop_handler_enabled;
     let drag_drop_state = Arc::new(Mutex::new(browser_client::DragDropState::default()));
+    #[cfg(windows)]
+    let chrome_drag_state = (drag_drop_handler_enabled && !browser_content
+      && surface_embed_parent.is_none() && offscreen.is_none())
+      .then(|| Arc::clone(&drag_drop_state));
     let web_content_process_terminate_handler = pending
       .on_web_content_process_terminate_handler
       .take()
@@ -1014,6 +1018,15 @@ impl<T: UserEvent> WinitCefApp<T> {
           return;
         };
         let browser_id = browser.identifier();
+        #[cfg(windows)]
+        if let Some(state) = chrome_drag_state
+          && host.runtime_style() == cef::RuntimeStyle::CHROME
+        {
+          let hwnd = windows::Win32::Foundation::HWND(host.window_handle().0 as _);
+          if let Err(error) = browser_client::install_chrome_drop_target(hwnd, state) {
+            log::error!("Native file drops unavailable for {label:?}: {error}");
+          }
+        }
 
         {
           let mut registry = scheme_registry.lock().unwrap();
