@@ -38,24 +38,24 @@
 //!
 //! # The Windows case
 //!
-//! **Windows currently runs unsandboxed, whatever the policy says.** Chromium's Windows
-//! sandbox is brokered by the executable rather than by the library: CEF wants a
-//! `sandbox_info` pointer from `cef_sandbox_info_create()` passed into both
-//! `CefExecuteProcess` and `CefInitialize`, and when it gets a null one it sets
-//! `CefSettings.no_sandbox` itself and appends `--no-sandbox`
-//! (`libcef/browser/main_runner.cc`). This runtime passes null.
+//! Chromium's Windows sandbox is brokered by the executable rather than by the library:
+//! CEF wants a `sandbox_info` pointer passed into both `CefExecuteProcess` and
+//! `CefInitialize`, and when it gets a null one it sets `CefSettings.no_sandbox` itself and
+//! appends `--no-sandbox` (`libcef/browser/main_runner.cc`).
 //!
-//! Fixing that is a packaging change, not a code change: since Chromium M138 the sandbox
-//! entry point can only be linked by a binary built with Chromium's own toolchain, so CEF
-//! ships prebuilt `bootstrap.exe` / `bootstrapc.exe` hosts that load the application as a
-//! DLL exporting `RunWinMain` or `RunConsoleMain` and hand it the pointer. A Tauri
-//! application is built as an executable, so until it can be built and bundled as a
-//! bootstrap-hosted DLL there is nothing to pass.
+//! Since Chromium M138 only a binary built with Chromium's own toolchain can create that
+//! pointer, so CEF ships prebuilt `bootstrap.exe` / `bootstrapc.exe` hosts. A host loads
+//! the DLL named after itself, calls the `RunWinMain` or `RunConsoleMain` it exports, and
+//! hands it the pointer. [`windows_bootstrap_entry!`](crate::windows_bootstrap_entry)
+//! exports both for an application's entry function and records the pointer, and the
+//! runtime passes it on wherever it starts CEF. Child processes are the same host and the
+//! same DLL, so they take the same path.
 //!
-//! Until then the honest thing is to say so: [`windows_sandbox_unavailable`] reports the
-//! gap so [`SandboxPolicy::Auto`] logs it like any other lost sandbox, and
-//! [`SandboxPolicy::Required`] fails loudly instead of quietly returning a promise the
-//! platform cannot keep.
+//! **An application started from its own executable has no broker and runs unsandboxed,
+//! whatever the policy says.** That is still how `cargo run` and a plain `tauri build`
+//! start it. [`windows_sandbox_unavailable`] reports it so [`SandboxPolicy::Auto`] logs it
+//! like any other lost sandbox, and [`SandboxPolicy::Required`] fails loudly instead of
+//! quietly returning a promise the process cannot keep.
 //!
 //! # macOS
 //!
@@ -65,12 +65,39 @@
 
 use crate::runtime::SandboxPolicy;
 
-/// Whether this platform can actually sandbox, given how the runtime initializes CEF.
+/// The sandbox information CEF's bootstrap executable handed this process, null without one.
+static WINDOWS_SANDBOX_INFO: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+  std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Records the sandbox information CEF's bootstrap executable passed to `RunWinMain` or
+/// `RunConsoleMain`, for the runtime to pass on when it starts CEF.
 ///
-/// Windows cannot yet: see the module docs. Kept as a function of a `cfg` rather than a
-/// `cfg` at every use site so the decision table stays testable on one platform.
-pub(crate) const fn windows_sandbox_unavailable() -> bool {
-  cfg!(windows)
+/// [`windows_bootstrap_entry!`](crate::windows_bootstrap_entry) calls this; an application
+/// that exports the two functions itself calls it first thing in each. It does nothing on
+/// other platforms, which have no such pointer.
+///
+/// # Safety
+///
+/// `sandbox_info` must be the pointer the bootstrap executable passed to the entry
+/// function, unchanged, and this must be called before the runtime is built or
+/// [`run_cef_helper_process`](crate::run_cef_helper_process) is called. CEF reads through
+/// the pointer.
+pub unsafe fn set_windows_sandbox_info(sandbox_info: *mut std::ffi::c_void) {
+  WINDOWS_SANDBOX_INFO.store(sandbox_info, std::sync::atomic::Ordering::Release);
+}
+
+/// What to pass CEF as its sandbox information: the bootstrap executable's pointer on
+/// Windows when the application was started by one, null everywhere else.
+pub(crate) fn windows_sandbox_info() -> *mut u8 {
+  WINDOWS_SANDBOX_INFO
+    .load(std::sync::atomic::Ordering::Acquire)
+    .cast()
+}
+
+/// Whether this process is on Windows without a sandbox broker: started from its own
+/// executable instead of CEF's bootstrap executable. See the module docs.
+pub(crate) fn windows_sandbox_unavailable() -> bool {
+  cfg!(windows) && windows_sandbox_info().is_null()
 }
 
 /// Why the sandbox is being turned off.
@@ -82,7 +109,7 @@ pub(crate) enum SandboxDisableReason {
   AppImageUserNamespacesRestricted,
   /// AppImage, no setuid helper, and user namespaces are unavailable altogether.
   AppImageUserNamespacesUnavailable,
-  /// Windows, where this runtime cannot supply CEF with a sandbox broker.
+  /// Windows, started from the application's own executable, so there is no broker.
   WindowsBrokerUnavailable,
 }
 
@@ -102,9 +129,10 @@ impl SandboxDisableReason {
          (/proc/sys/user/max_user_namespaces is 0)"
       }
       Self::WindowsBrokerUnavailable => {
-        "the Windows sandbox needs a broker this runtime cannot supply: CEF requires the \
-         application to be hosted by its bootstrap executable as a DLL, and a Tauri \
-         application is built as an executable"
+        "the Windows sandbox needs a broker only CEF's bootstrap executable can supply, and \
+         this process was started from the application's own executable: ship the \
+         application as a DLL exporting `windows_bootstrap_entry!` next to a copy of \
+         `bootstrap.exe` named after it"
       }
     }
   }
@@ -137,8 +165,8 @@ pub(crate) enum SandboxDecision {
 /// process is allowed to do.
 ///
 /// `windows_broker_unavailable` is [`windows_sandbox_unavailable`]: on Windows CEF drops
-/// the sandbox itself when the embedder hands it no broker, so the runtime cannot keep a
-/// sandbox there however the policy is set.
+/// the sandbox itself when the embedder hands it no broker, so a process without one
+/// cannot keep a sandbox however the policy is set.
 pub(crate) fn sandbox_decision(
   policy: SandboxPolicy,
   windows_broker_unavailable: bool,
@@ -261,7 +289,8 @@ pub(crate) fn resolve_sandbox_decision(policy: SandboxPolicy) -> SandboxDecision
 
 /// The policy's own answer, with nothing to probe: neither Windows nor macOS has an
 /// equivalent of the AppImage case. macOS therefore keeps the sandbox under
-/// [`SandboxPolicy::Auto`]; Windows cannot, for the reason in the module docs.
+/// [`SandboxPolicy::Auto`]; Windows keeps it when CEF's bootstrap executable started the
+/// process, for the reason in the module docs.
 #[cfg(not(any(
   target_os = "linux",
   target_os = "dragonfly",
@@ -675,11 +704,22 @@ mod tests {
     );
   }
 
-  /// The runtime hands CEF a null Windows sandbox broker, and CEF answers that by
-  /// dropping the sandbox itself. Asserted on every platform so the constant cannot drift
-  /// away from what `resolve_sandbox_decision` passes.
+  /// Without a bootstrap executable there is no broker to hand CEF, and CEF answers a null
+  /// one by dropping the sandbox itself; with one, the pointer it passed is what CEF gets.
+  /// One test, because the pointer is process-wide state.
   #[test]
-  fn the_windows_broker_is_reported_as_unavailable_only_on_windows() {
+  fn the_windows_broker_is_what_the_bootstrap_executable_passed() {
+    assert!(windows_sandbox_info().is_null());
+    assert_eq!(windows_sandbox_unavailable(), cfg!(windows));
+
+    let mut broker = 0_u8;
+    // SAFETY: nothing in this test process starts CEF, so the pointer is never read.
+    unsafe { set_windows_sandbox_info(std::ptr::from_mut(&mut broker).cast()) };
+    assert_eq!(windows_sandbox_info(), std::ptr::from_mut(&mut broker));
+    assert!(!windows_sandbox_unavailable());
+
+    // SAFETY: as above.
+    unsafe { set_windows_sandbox_info(std::ptr::null_mut()) };
     assert_eq!(windows_sandbox_unavailable(), cfg!(windows));
   }
 

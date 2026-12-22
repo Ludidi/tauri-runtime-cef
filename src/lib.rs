@@ -40,6 +40,7 @@ mod runtime;
 // `SandboxPolicy` itself is public API and lives in `runtime`; this module holds the
 // decision behind it.
 mod sandbox;
+pub use sandbox::set_windows_sandbox_info;
 /// Helpers for the Chromium command line the runtime hands to CEF.
 mod switches;
 mod tauri_ext;
@@ -47,6 +48,10 @@ mod webview;
 pub use devtools::{DevToolsMessageIdExhausted, allocate_devtools_message_id};
 pub use frame::{FrameEvent, FrameEventHandler, FrameEventKind};
 pub use frame_navigation::{FrameNavigationState, NativeDocumentToken};
+/// What [`windows_bootstrap_entry!`] expands to. Not part of the public interface.
+#[doc(hidden)]
+#[path = "windows_bootstrap.rs"]
+pub mod __bootstrap;
 mod window;
 mod window_builder;
 mod window_handle;

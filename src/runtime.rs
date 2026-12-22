@@ -149,23 +149,27 @@ pub enum SecretStorage {
 ///
 /// Defaults to [`SandboxPolicy::Auto`], which keeps the sandbox wherever the runtime can.
 ///
-/// # Windows does not have a sandbox here yet
+/// # Windows needs CEF's bootstrap executable
 ///
-/// **Whatever this policy says, a Windows build currently runs unsandboxed.** CEF wants a
-/// sandbox broker pointer that, since Chromium M138, only a binary built with Chromium's
-/// own toolchain can create; CEF supplies prebuilt `bootstrap.exe` hosts for that, and
-/// they load the application as a DLL, which a Tauri application is not. Given a null
-/// broker CEF sets `no_sandbox` itself, so there is no configuration here that changes
-/// the outcome — only whether the runtime warns about it ([`Self::Auto`]) or refuses to
-/// start ([`Self::Required`]).
+/// On Windows the sandbox broker lives in the executable, and since Chromium M138 only a
+/// binary built with Chromium's own toolchain can create it. CEF supplies prebuilt
+/// `bootstrap.exe` and `bootstrapc.exe` hosts for that, which load the application as a
+/// DLL. An application shipped that way, with its entry function exported through
+/// [`windows_bootstrap_entry!`](crate::windows_bootstrap_entry), is sandboxed like on any
+/// other platform.
+///
+/// **Started from its own executable, a Windows application runs unsandboxed whatever
+/// this policy says.** Given a null broker CEF sets `no_sandbox` itself, so the policy
+/// only decides whether the runtime warns about it ([`Self::Auto`]) or refuses to start
+/// ([`Self::Required`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SandboxPolicy {
   /// Keep the sandbox wherever it can be kept, and log a warning naming the reason
   /// wherever it cannot.
   ///
-  /// It cannot be kept in two situations: on Windows, always, for the reason above; and
-  /// on Linux or BSD when the application runs from an AppImage on a system that has
+  /// It cannot be kept in two situations: on Windows when the application was started
+  /// from its own executable, for the reason above; and on Linux or BSD when the application runs from an AppImage on a system that has
   /// neither the setuid `chrome-sandbox` helper nor usable unprivileged user namespaces,
   /// where the alternative is not an unsandboxed application but no application at all,
   /// since Chromium aborts with "No usable sandbox!".
@@ -178,7 +182,8 @@ pub enum SandboxPolicy {
   /// Pick this when running unsandboxed is not an acceptable outcome and a hard failure
   /// is preferable. On Linux the user can then install the setuid helper, point
   /// `CHROME_DEVEL_SANDBOX` at one, or re-enable unprivileged user namespaces; on Windows
-  /// there is nothing they can do, so this always fails there.
+  /// there is nothing they can do, so ship the application behind the bootstrap
+  /// executable before picking this.
   Required,
   /// Always run without a sandbox, on every platform.
   ///
@@ -2855,7 +2860,7 @@ pub fn run_cef_helper_process() {
   let _ = cef::execute_process(
     Some(args.as_main_args()),
     Some(&mut app),
-    std::ptr::null_mut(),
+    crate::sandbox::windows_sandbox_info(),
   );
 }
 
@@ -3208,7 +3213,7 @@ impl<T: UserEvent> CefRuntime<T> {
       let ret = cef::execute_process(
         Some(args.as_main_args()),
         Some(&mut helper_app),
-        std::ptr::null_mut(),
+        crate::sandbox::windows_sandbox_info(),
       );
       // A subprocess finished its work; exit with its exit code instead of
       // falling through to browser runtime initialization.
@@ -3567,7 +3572,7 @@ impl<T: UserEvent> CefRuntime<T> {
     let ret = cef::execute_process(
       Some(args.as_main_args()),
       Some(&mut app),
-      std::ptr::null_mut(),
+      crate::sandbox::windows_sandbox_info(),
     );
     assert_eq!(
       ret, -1,
@@ -3648,7 +3653,7 @@ impl<T: UserEvent> CefRuntime<T> {
       Some(args.as_main_args()),
       Some(&settings),
       Some(&mut app),
-      std::ptr::null_mut(),
+      crate::sandbox::windows_sandbox_info(),
     ) != 1
     {
       return Err(Error::WebviewRuntimeNotInstalled);
