@@ -840,7 +840,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         window_id,
         webview_id,
         label: pending.label.clone(),
-        initial_url: Some(pending.url.as_str().to_string()),
+        initial_url: startup_retry_url(browser_content, pending.url.as_str()),
         is_surface_guest: surface_embed_parent.is_some(),
         devtools_enabled,
         zoom_hotkeys_enabled,
@@ -1591,6 +1591,12 @@ impl CefInitScript {
 #[cfg(any(debug_assertions, feature = "devtools"))]
 fn is_alloy_style(runtime_style: Option<RuntimeStyle>) -> bool {
   cfg!(target_os = "macos") || matches!(runtime_style, Some(RuntimeStyle::Alloy))
+}
+
+// Only recover application startup. A browser navigation can finish without
+// committing a document (downloads, HTTP 204). Replaying it repeats the request.
+fn startup_retry_url(browser_content: bool, url: &str) -> Option<String> {
+  (!browser_content).then(|| url.to_owned())
 }
 
 pub(crate) fn initialization_scripts(
@@ -2533,6 +2539,13 @@ mod tests {
 
 #[cfg(test)]
 mod browser_content_tests {
+  #[test]
+  fn blank_page_recovery_never_replays_a_browser_download() {
+    let url = "https://example.org/export";
+    assert_eq!(super::startup_retry_url(true, url), None);
+    assert_eq!(super::startup_retry_url(false, url).as_deref(), Some(url));
+  }
+
   #[test]
   fn ordinary_websites_do_not_receive_application_scripts() {
     let mut attrs =
